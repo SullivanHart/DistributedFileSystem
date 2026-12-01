@@ -1,24 +1,61 @@
 x-node: &node
-  image: python:3.12-slim
+  build: .
   working_dir: /app
   volumes:
     - .:/app
-  environment:
+  cap_add:
+    - NET_ADMIN
+  environment: &env
     PYTHONUNBUFFERED: "1"
+    MASTER_URL: "http://master:8000"
+    REPLICATION_FACTOR: "2"
+    CHUNK_SIZE: "1048576"
+    HEARTBEAT_INTERVAL: "2"
+    HEARTBEAT_TIMEOUT: "6"
+    LEASE_DURATION: "30"
 
 services:
   master:
     <<: *node
-    command: python -m http.server 8000 --bind 0.0.0.0
+    command: python master.py
     ports:
       - "127.0.0.1:8000:8000"
 
   chunk1:
     <<: *node
-    command: python -m http.server 8000 --bind 0.0.0.0 --directory /data
+    command: python chunk.py
+    environment:
+      <<: *env
+      NODE_ID: "chunk1"
+      NODE_HOST: "chunk1"
+      NODE_PORT: "8000"
     volumes:
       - .:/app
       - chunk1-data:/data
+
+  chunk2:
+    <<: *node
+    command: python chunk.py
+    environment:
+      <<: *env
+      NODE_ID: "chunk2"
+      NODE_HOST: "chunk2"
+      NODE_PORT: "8000"
+    volumes:
+      - .:/app
+      - chunk2-data:/data
+
+  chunk3:
+    <<: *node
+    command: python chunk.py
+    environment:
+      <<: *env
+      NODE_ID: "chunk3"
+      NODE_HOST: "chunk3"
+      NODE_PORT: "8000"
+    volumes:
+      - .:/app
+      - chunk3-data:/data
 
   client:
     <<: *node
@@ -26,3 +63,5 @@ services:
 
 volumes:
   chunk1-data:
+  chunk2-data:
+  chunk3-data:
