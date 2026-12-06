@@ -124,6 +124,9 @@ class MasterHandler(Handler):
                     return
 
                 if self.path == "/files/append":
+                    if int(body.get("size", 0)) > CHUNK_SIZE:
+                        self.reply_json(400, {"error": "append larger than chunk size"})
+                        return
                     cids = files.setdefault(body["name"], [])
                     if body.get("new_chunk") or not cids:
                         alloc = alloc_chunk()

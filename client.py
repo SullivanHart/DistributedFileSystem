@@ -58,10 +58,12 @@ def get_file(dfs_name, local_path, workers=4):
 
 
 def append_bytes(dfs_name, data):
+    if len(data) > CHUNK_SIZE:
+        raise ValueError(f"append of {len(data)} bytes exceeds chunk size {CHUNK_SIZE}")
     for new_chunk in (False, True):
         lease = leases.get(dfs_name)
         if new_chunk or not lease or time.time() >= lease["lease_expiry"] - 1:
-            lease = req_json(f"{MASTER_URL}/files/append", method="POST", json_data={"name": dfs_name, "new_chunk": new_chunk})["chunk"]
+            lease = req_json(f"{MASTER_URL}/files/append", method="POST", json_data={"name": dfs_name, "new_chunk": new_chunk, "size": len(data)})["chunk"]
             leases[dfs_name] = lease
 
         secs = [r for r in lease["replicas"] if r != lease["primary"]]
