@@ -14,13 +14,13 @@ t0=$(date +%s.%N)
 docker compose stop chunk2
 while true; do
   st=$(docker compose exec -T client python client.py status)
-  if python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if not d["nodes"]["chunk2"]["alive"] and d["under_replicated"]==0 else 1)' <<< "$st"; then
+  if docker compose exec -T client python -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if not d["nodes"]["chunk2"]["alive"] and d["under_replicated"]==0 else 1)' <<< "$st"; then
     break
   fi
   sleep 1
 done
 t1=$(date +%s.%N)
-python3 -c "print(f'recovered in {$t1 - $t0:.2f}s')"
+docker compose exec -T client python -c "print(f'recovered in {$t1 - $t0:.2f}s')"
 docker compose exec -T client python client.py status
 
 docker compose start chunk2
