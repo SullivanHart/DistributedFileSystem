@@ -11,6 +11,12 @@ nodes = {}   # node_id -> {addr, last_seen, alive, chunks}
 files = {}   # filename -> [chunk_id, ...]
 chunks = {}  # chunk_id -> {replicas: set, primary, lease_expiry}
 
+REQUIRED_FIELDS = {
+    "/heartbeat": ("node_id", "addr"),
+    "/files/create": ("name",),
+    "/files/append": ("name",),
+}
+
 
 def alive_nodes(exclude=()):
     return sorted(
@@ -100,7 +106,19 @@ class MasterHandler(Handler):
         self.reply_json(404, {"error": "not found"})
 
     def do_post(self):
-        body = self.read_json()
+        try:
+            body = self.read_json()
+        except ValueError:
+            self.reply_json(400, {"error": "invalid JSON body"})
+            return
+        if not isinstance(body, dict):
+            self.reply_json(400, {"error": "JSON body must be an object"})
+            return
+        missing = [k for k in REQUIRED_FIELDS.get(self.path, ()) if k not in body]
+        if missing:
+            self.reply_json(400, {"error": f"missing field(s): {', '.join(missing)}"})
+            return
+
         if self.path == "/heartbeat":
             nid, addr = body["node_id"], body["addr"]
             reported = set(body.get("chunks", []))
@@ -154,6 +172,9 @@ class MasterHandler(Handler):
                     return
         except RuntimeError as e:
             self.reply_json(503, {"error": str(e)})
+            return
+        except (ValueError, TypeError) as e:  # e.g. non-numeric num_chunks or size
+            self.reply_json(400, {"error": f"bad request: {e}"})
             return
 
         self.reply_json(404, {"error": "not found"})
