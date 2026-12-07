@@ -1,10 +1,14 @@
+import json
+import os
 import threading
 import time
 import urllib.parse
 import uuid
 from http.server import ThreadingHTTPServer
 
-from common import CHUNK_SIZE, HB_INTERVAL, HB_TIMEOUT, LEASE_TTL, REP_FACTOR, Handler, req_json
+from common import CHUNK_SIZE, HB_INTERVAL, HB_TIMEOUT, LEASE_TTL, REP_FACTOR, Handler, req, req_json
+
+STATE_FILE = os.getenv("STATE_FILE", "/data/master_state.json")
 
 lock = threading.RLock()
 nodes = {}   # node_id -> {addr, last_seen, alive, chunks}
@@ -17,6 +21,44 @@ REQUIRED_FIELDS = {
     "/files/append": ("name",),
 }
 
+def save_state():
+    state_dir = os.path.dirname(STATE_FILE)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
+    snapshot = {
+        "files": files,
+        "chunks": {
+            cid: {
+                "replicas": sorted(meta["replicas"]),
+                "primary": meta["primary"],
+                "lease_expiry": meta["lease_expiry"],
+            }
+            for cid, meta in chunks.items()
+        },
+    }
+    tmp = f"{STATE_FILE}.tmp_{threading.get_ident()}"
+    with open(tmp, "w") as f:
+        json.dump(snapshot, f)
+    os.replace(tmp, STATE_FILE)
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            snapshot = json.load(f)
+        with lock:
+            files.clear()
+            files.update(snapshot.get("files", {}))
+            chunks.clear()
+            for cid, meta in snapshot.get("chunks", {}).items():
+                chunks[cid] = {
+                    "replicas": set(meta.get("replicas", [])),
+                    "primary": meta.get("primary"),
+                    "lease_expiry": meta.get("lease_expiry", 0) or 0,
+                }
+    except Exception as e:
+        print(f"failed to load state: {e}", flush=True)
 
 def alive_nodes(exclude=()):
     return sorted(
@@ -43,11 +85,36 @@ def alloc_chunk():
     }
 
 
+def delete_chunk(cids):
+    delete_targets = []
+    with lock:
+        for cid in cids:
+            meta = chunks.pop(cid, None)
+            if not meta:
+                continue
+            for nid in meta["replicas"]:
+                if nid in nodes:
+                    nodes[nid]["chunks"].discard(cid)
+                    if nodes[nid]["alive"]:
+                        delete_targets.append((nodes[nid]["addr"], cid))
+        save_state()
+
+    def _cleanup():
+        for addr, cid, in delete_targets:
+            try:
+                req(f"http://{addr}/chunk/{cid}", method="DELETE", timeout=5)
+            except Exception as e:
+                print(f"delete error {cid[:8]} on {addr} failed: {e}", flush=True)
+
+    if delete_targets:
+        threading.Thread(target=_cleanup, daemon=True).start()
+
 def monitor_loop():
     while True:
         time.sleep(HB_INTERVAL)
         now = time.time()
         tasks = []
+        state_changed = False
         with lock:
             for nid, n in nodes.items():
                 if n["alive"] and now - n["last_seen"] > HB_TIMEOUT:
@@ -56,17 +123,25 @@ def monitor_loop():
 
             for cid, meta in chunks.items():
                 up = [nid for nid in meta["replicas"] if nodes.get(nid, {}).get("alive")]
+                if meta["primary"] not in up and meta["lease_expiry"] > 0:
+                    meta["primary"] = up[0] if up else None
+                    meta["lease_expiry"] = 0
+                    state_changed = True
                 if 0 < len(up) < REP_FACTOR:
                     targets = alive_nodes(exclude=set(up))[: REP_FACTOR - len(up)]
                     for dst in targets:
                         tasks.append((cid, nodes[up[0]]["addr"], dst, nodes[dst]["addr"]))
+            if state_changed:
+                save_state()
 
         for cid, src_addr, dst, dst_addr in tasks:
             try:
                 req_json(f"http://{src_addr}/replicate", method="POST", json_data={"chunk_id": cid, "target": dst_addr})
                 with lock:
-                    chunks[cid]["replicas"].add(dst)
-                    nodes[dst]["chunks"].add(cid)
+                    if cid in chunks:
+                        chunks[cid]["replicas"].add(dst)
+                        nodes[dst]["chunks"].add(cid)
+                        save_state()
                 print(f"re-replicated {cid[:8]} -> {dst}", flush=True)
             except Exception as e:
                 print(f"replicate error {cid[:8]}: {e}", flush=True)
@@ -90,6 +165,21 @@ class MasterHandler(Handler):
                 })
             return
 
+        if parsed.path == "/files/list":
+            with lock:
+                listing = {
+                    fname: {
+                        "chunks": len(cids),
+                        "alive_replicas": min(
+                            (sum(1 for nid in chunks[c]["replicas"] if nodes.get(nid, {}).get("alive")) for c in cids if c in chunks),
+                            default=0
+                        ),
+                    }
+                    for fname, cids, in sorted(files.items())
+                }
+            self.reply_json(200, {"files": listing})
+            return
+        
         if parsed.path == "/files/info":
             name = urllib.parse.parse_qs(parsed.query).get("name", [""])[0]
             with lock:
@@ -134,33 +224,50 @@ class MasterHandler(Handler):
             return
 
         try:
-            with lock:
-                if self.path == "/files/create":
+            if self.path == "/files/create":
+                old_cids = []
+                with lock:
+                    name = body["name"]
+                    if name in files:
+                        old_cids = files[name]
                     allocated = [alloc_chunk() for _ in range(max(1, int(body.get("num_chunks", 1))))]
-                    files[body["name"]] = [c["chunk_id"] for c in allocated]
-                    self.reply_json(200, {"name": body["name"], "chunk_size": CHUNK_SIZE, "chunks": allocated})
-                    return
+                    files[name] = [c["chunk_id"] for c in allocated]
+                    save_state()
+                if old_cids:
+                    delete_chunk(old_cids)
+                self.reply_json(200, {"name": name, "chunk_size": CHUNK_SIZE, "chunks": allocated})
+                return
 
-                if self.path == "/files/append":
-                    if int(body.get("size", 0)) > CHUNK_SIZE:
-                        self.reply_json(400, {"error": "append larger than chunk size"})
+            if self.path == "/files/delete":
+                name = body.get("name", "")
+                with lock:
+                    if name not in files:
+                        self.reply_json(404, {"error": "not found"})
                         return
+                    old_cids = files.pop(name)
+                delete_chunk(old_cids)
+                self.reply_json(200, {"ok": True, "deleted": name, "chunks_removed": len(old_cids)})
+                return
+
+            if self.path == "/files/append":
+                with lock:
                     cids = files.setdefault(body["name"], [])
                     if body.get("new_chunk") or not cids:
                         alloc = alloc_chunk()
                         cids.append(alloc["chunk_id"])
+                        save_state()
                         self.reply_json(200, {"chunk": alloc})
                         return
-
                     cid = cids[-1]
                     meta = chunks[cid]
                     up = [nid for nid in sorted(meta["replicas"]) if nodes.get(nid, {}).get("alive")]
                     if not up:
-                        raise RuntimeError("no alive replicas for tail chunk")
+                        raise RuntimeError("no alive replicas for last chunk")
                     now = time.time()
                     if meta["primary"] not in up or meta["lease_expiry"] <= now:
                         meta["primary"] = up[0]
                         meta["lease_expiry"] = now + LEASE_TTL
+                        save_state()
                     p = meta["primary"]
                     ordered = [p] + [nid for nid in up if nid != p]
                     self.reply_json(200, {"chunk": {
@@ -181,5 +288,6 @@ class MasterHandler(Handler):
 
 
 if __name__ == "__main__":
+    load_state()
     threading.Thread(target=monitor_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", 8000), MasterHandler).serve_forever()
