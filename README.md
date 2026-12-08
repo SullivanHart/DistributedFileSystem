@@ -76,5 +76,3 @@ The system will possess an append-mostly consistency model to mitigate diverging
 ## Authors
 
 Ethan Buenting, Ethan Van Caster, and Sullivan Hart 
-
-Testing if I can push
