@@ -42,6 +42,31 @@ docker compose ps
 docker compose down
 ```
 
+## Usage & Verification
+
+Check cluster status:
+
+```bash
+docker compose exec client python client.py status
+```
+
+Upload, download, and append files:
+
+```bash
+docker compose exec client python client.py put /tmp/local.bin remote.bin
+docker compose exec client python client.py get remote.bin /tmp/out.bin
+docker compose exec client python client.py append log.txt "hello"
+```
+
+Run benchmarks:
+
+```bash
+docker compose exec client python client.py benchmark
+./fault_test.sh
+```
+
+Configuration (`REPLICATION_FACTOR`, `CHUNK_SIZE`, `HEARTBEAT_INTERVAL`, `HEARTBEAT_TIMEOUT`, `LEASE_DURATION`) can be adjusted in `compose.yml`.
+
 ## About
 
 This project entails designing and implementing a containerized, chunk-based Distributed File System utilizing a master node and chunk servers independently operating in Docker. An additional Docker container will function as a client/benchmark node, which we will use to quantify the metrics of our system and support parallel file uploads and downloads. The master node will oversee managing chunk data mapping and leasing to ensure we meet our desired replication factor. The individual chunk servers will function as independent nodes with peer-to-peer data pipelining. The initial plan is to start with a replication factor of 2 with 3 chunk servers, but both replication factor and chunk server quantity should be easily scalable within the project implementation. 
