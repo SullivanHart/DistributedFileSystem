@@ -1,0 +1,21 @@
+services:
+  master:
+    environment:
+      REPLICATION_FACTOR: "2"
+      CHUNK_SIZE: "1048576"
+  chunk1:
+    environment:
+      REPLICATION_FACTOR: "2"
+      CHUNK_SIZE: "1048576"
+  chunk2:
+    environment:
+      REPLICATION_FACTOR: "2"
+      CHUNK_SIZE: "1048576"
+  chunk3:
+    environment:
+      REPLICATION_FACTOR: "2"
+      CHUNK_SIZE: "1048576"
+  client:
+    environment:
+      REPLICATION_FACTOR: "2"
+      CHUNK_SIZE: "1048576"
