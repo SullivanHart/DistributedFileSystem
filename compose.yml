@@ -20,6 +20,9 @@ services:
     command: python master.py
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - .:/app
+      - master-data:/data
 
   chunk1:
     <<: *node
@@ -62,6 +65,7 @@ services:
     command: ["sleep", "infinity"]
 
 volumes:
+  master-data:
   chunk1-data:
   chunk2-data:
   chunk3-data:

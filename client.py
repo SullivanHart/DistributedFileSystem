@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from common import CHUNK_SIZE, MASTER_URL, req, req_json
 
 leases = {}  # dfs_name -> tail chunk lease
+lease_lock = __import__("threading").Lock()
 
 
 def put_file(local_path, dfs_name, workers=4):
@@ -28,7 +29,10 @@ def put_file(local_path, dfs_name, workers=4):
             f.seek(idx * csize)
             data = f.read(csize)
         secs = [r for r in c["replicas"] if r != c["primary"]]
-        req(f"http://{c['primary']}/chunk/{c['chunk_id']}", method="PUT", body=data, headers={"X-Replicas": ",".join(secs)} if secs else {})
+        hdrs = {"X-Checksum": hashlib.sha256(data).hexdigest()}
+        if secs:
+            hdrs["X-Replicas"] = ",".join(secs)
+        req(f"http://{c['primary']}/chunk/{c['chunk_id']}", method="PUT", body=data, headers=hdrs)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for fut in [pool.submit(send_chunk, i, c) for i, c in enumerate(meta["chunks"])]:
@@ -61,29 +65,50 @@ def append_bytes(dfs_name, data):
     if len(data) > CHUNK_SIZE:
         raise ValueError(f"append of {len(data)} bytes exceeds chunk size {CHUNK_SIZE}")
     for new_chunk in (False, True):
-        lease = leases.get(dfs_name)
-        if new_chunk or not lease or time.time() >= lease["lease_expiry"] - 1:
-            lease = req_json(f"{MASTER_URL}/files/append", method="POST", json_data={"name": dfs_name, "new_chunk": new_chunk, "size": len(data)})["chunk"]
-            leases[dfs_name] = lease
+        with lease_lock:
+            lease = leases.get(dfs_name)
+            if new_chunk or not lease or time.time() >= lease["lease_expiry"] - 1:
+                lease = req_json(
+                    f"{MASTER_URL}/files/append",
+                    method="POST",
+                    json_data={"name": dfs_name, "new_chunk": new_chunk, "size": len(data)},
+                )["chunk"]
+                leases[dfs_name] = lease
 
         secs = [r for r in lease["replicas"] if r != lease["primary"]]
+        hdrs = {"X-Lease-Expiry": str(lease["lease_expiry"])}
+        if secs:
+            hdrs["X-Replicas"] = ",".join(secs)
         try:
             _, raw = req(
                 f"http://{lease['primary']}/chunk/{lease['chunk_id']}/append",
                 method="POST",
                 body=data,
-                headers={"X-Replicas": ",".join(secs)} if secs else {},
+                headers=hdrs,
             )
             return json.loads(raw)
         except urllib.error.HTTPError as e:
-            if e.code == 409 and not new_chunk:
+            with lease_lock:
+                leases.pop(dfs_name, None)
+            if e.code in (403, 409) and not new_chunk:
                 continue
             raise
         except OSError:
-            leases.pop(dfs_name, None)
+            with lease_lock:
+                leases.pop(dfs_name, None)
             if new_chunk:
                 raise
     raise RuntimeError("append failed")
+
+
+def list_files():
+    return req_json(f"{MASTER_URL}/files/list")
+
+
+def delete_file(dfs_name):
+    with lease_lock:
+        leases.pop(dfs_name, None)
+    return req_json(f"{MASTER_URL}/files/delete", method="POST", json_data={"name": dfs_name})
 
 
 def sha256(path):
@@ -92,6 +117,38 @@ def sha256(path):
         while b := f.read(65536):
             h.update(b)
     return h.hexdigest()
+
+
+def concurrent_append_test(threads=4, appends_per_thread=25):
+    name = f"bench_conc_app_int{int(time.time())}"
+    expected_lines = set()
+    lines_lock = __import__("threading").Lock()
+
+    def worker(tid):
+        for i in range(appends_per_thread):
+            line = f"worker={tid} seq={i} payload={'X' * 64}\n"
+            with lines_lock:
+                expected_lines.add(line)
+            append_bytes(name, line.encode())
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        for fut in [pool.submit(worker, tid) for tid in range(threads)]:
+            fut.result()
+    dt = time.perf_counter() - t0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dst = os.path.join(tmp, "conc_out.txt")
+        get_file(name, dst)
+        with open(dst, "r", encoding="utf-8") as f:
+            actual_lines = f.readlines()
+
+    delete_file(name)
+    total = threads * appends_per_thread
+    ok = len(actual_lines) == total and set(actual_lines) == expected_lines
+    print(f"concurrent append ({threads}x{appends_per_thread}={total} ops): {dt:.3f}s ({total / dt:.1f} ops/s), ok={ok}")
+    if not ok:
+        raise RuntimeError(f"concurrent append mismatch: expected {total} unique lines, got {len(actual_lines)}")
 
 
 def benchmark(size_mb, workers_list):
@@ -119,19 +176,28 @@ def benchmark(size_mb, workers_list):
             append_bytes(name, b"A" * 4096)
         dt = time.perf_counter() - t0
         print(f"append 50x4KiB: {dt:.3f}s ({50 / dt:.1f} ops/s)")
+        delete_file(name)
+
+    concurrent_append_test(threads=4, appends_per_thread=25)
 
 
 if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "status":
         print(json.dumps(req_json(f"{MASTER_URL}/status"), indent=2))
+    elif cmd == "list":
+        print(json.dumps(list_files(), indent=2))
     elif cmd == "put":
         print(json.dumps(put_file(args[0], args[1]), indent=2))
     elif cmd == "get":
         print(json.dumps(get_file(args[0], args[1]), indent=2))
     elif cmd == "append":
         print(json.dumps(append_bytes(args[0], (args[1] + "\n").encode()), indent=2))
+    elif cmd == "delete":
+        print(json.dumps(delete_file(args[0]), indent=2))
     elif cmd == "benchmark":
         benchmark(int(args[0]) if args else 8, [1, 4])
+    elif cmd == "test-concurrent":
+        concurrent_append_test(int(args[0]) if args else 4, int(args[1]) if len(args) > 1 else 25)
     else:
         sys.exit(f"unknown command: {cmd}")

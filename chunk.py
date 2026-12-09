@@ -1,3 +1,4 @@
+import hashlib
 import os
 import threading
 import time
@@ -24,11 +25,16 @@ def next_hop(hdr):
     return (peers[0], ",".join(peers[1:])) if peers else (None, "")
 
 
+def write_checksum(cid, sha_hex):
+    with open(chunk_path(f"{cid}.sha256"), "w", encoding="utf-8") as f:
+        f.write(sha_hex)
+
+
 def heartbeat_loop():
     addr = f"{NODE_HOST}:{NODE_PORT}"
     while True:
         try:
-            cids = [f for f in os.listdir(DATA_DIR) if not f.startswith(".")]
+            cids = [f for f in os.listdir(DATA_DIR) if not f.startswith(".") and not f.endswith(".sha256")]
             req_json(f"{MASTER_URL}/heartbeat", method="POST", json_data={"node_id": NODE_ID, "addr": addr, "chunks": cids}, timeout=5)
         except Exception as e:
             print(f"[{NODE_ID}] hb error: {e}", flush=True)
@@ -47,7 +53,16 @@ class ChunkHandler(Handler):
             return
         with locks.setdefault(cid, threading.Lock()):
             with open(p, "rb") as f:
-                self.reply(200, f.read())
+                data = f.read()
+            sha_file = chunk_path(f"{cid}.sha256")
+            if os.path.exists(sha_file):
+                with open(sha_file, "r", encoding="utf-8") as sf:
+                    expected_sha = sf.read().strip()
+                if hashlib.sha256(data).hexdigest() != expected_sha:
+                    self.reply_json(500, {"error": "checksum_mismatch"})
+                    return
+
+        self.reply(200, data)
 
     def do_put(self):
         if not self.path.startswith("/chunk/"):
@@ -55,6 +70,13 @@ class ChunkHandler(Handler):
             return
         cid = self.path[7:]
         data = self.read_body()
+        actual_sha = hashlib.sha256(data).hexdigest()
+        expected_sha = self.headers.get("X-Checksum")
+
+        if expected_sha and actual_sha != expected_sha:
+            self.reply_json(400, {"error": "checksum_mismatch", "expected": expected_sha, "actual": actual_sha})
+            return
+        
         nxt, rest = next_hop(self.headers.get("X-Replicas"))
 
         with locks.setdefault(cid, threading.Lock()):
@@ -62,15 +84,19 @@ class ChunkHandler(Handler):
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, chunk_path(cid))
+            write_checksum(cid, actual_sha)
 
         if nxt:
+            hdrs = {"X-Checksum": actual_sha}
+            if rest:
+                hdrs["X-Replicas"] = rest
             try:
-                req(f"http://{nxt}/chunk/{cid}", method="PUT", body=data, headers={"X-Replicas": rest} if rest else {})
+                req(f"http://{nxt}/chunk/{cid}", method="PUT", body=data, headers=hdrs)
             except (urllib.error.HTTPError, OSError) as e:
                 self.reply_json(502, {"error": str(e)})
                 return
 
-        self.reply_json(200, {"ok": True, "size": len(data)})
+        self.reply_json(200, {"ok": True, "size": len(data), "checksum": actual_sha})
 
     def do_post(self):
         if self.path == "/replicate":
@@ -83,7 +109,8 @@ class ChunkHandler(Handler):
             with locks.setdefault(cid, threading.Lock()):
                 with open(p, "rb") as f:
                     data = f.read()
-            req(f"http://{body['target']}/chunk/{cid}", method="PUT", body=data)
+            sha = hashlib.sha256(data).hexdigest()
+            req(f"http://{body['target']}/chunk/{cid}", method="PUT", body=data, headers={"X-Checksum": sha})
             self.reply_json(200, {"ok": True})
             return
 
@@ -92,10 +119,14 @@ class ChunkHandler(Handler):
             data = self.read_body()
             nxt, rest = next_hop(self.headers.get("X-Replicas"))
             off_hdr = self.headers.get("X-Offset")
+            lease_exp = self.headers.get("X-Lease-Expiry")
             p = chunk_path(cid)
 
             with locks.setdefault(cid, threading.Lock()):
                 if off_hdr is None:
+                    if lease_exp is not None and time.time() > float(lease_exp):
+                        self.reply_json(403, {"error": "lease_expired"})
+                        return
                     offset = os.path.getsize(p) if os.path.exists(p) else 0
                     if offset + len(data) > CHUNK_SIZE:
                         self.reply_json(409, {"error": "chunk_full", "offset": offset})
@@ -106,6 +137,9 @@ class ChunkHandler(Handler):
                 with open(p, "r+b" if os.path.exists(p) else "wb") as f:
                     f.seek(offset)
                     f.write(data)
+
+                with open(p, "rb") as f:
+                    write_checksum(cid, hashlib.sha256(f.read()).hexdigest())
 
             if nxt:
                 hdrs = {"X-Offset": str(offset)}
@@ -121,6 +155,21 @@ class ChunkHandler(Handler):
             return
 
         self.reply_json(404, {"error": "not found"})
+
+    def do_delete(self):
+        if not self.path.startswith("/chunk/"):
+            self.reply_json(404, {"error": "not found"})
+            return
+        cid = self.path[7:]
+        p = chunk_path(cid)
+        with locks.setdefault(cid, threading.Lock()):
+            if os.path.exists(p):
+                os.remove(p)
+            sha_file = chunk_path(f"{cid}.sha256")
+            if os.path.exists(sha_file):
+                os.remove(sha_file)
+        locks.pop(cid, None)
+        self.reply_json(200, {"ok": True})
 
 
 if __name__ == "__main__":
