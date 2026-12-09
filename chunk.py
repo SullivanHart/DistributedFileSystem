@@ -1,3 +1,6 @@
+
+# Python implemention of a chunk server for a distributed file system.
+
 import hashlib
 import os
 import threading
@@ -15,21 +18,21 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 locks = {}
 
-
+# Returns the path to the chunk file for a given chunk ID.
 def chunk_path(cid):
     return os.path.join(DATA_DIR, os.path.basename(cid))
 
-
+# Returns the path to the checksum file for a given chunk ID.
 def next_hop(hdr):
     peers = [p.strip() for p in (hdr or "").split(",") if p.strip()]
     return (peers[0], ",".join(peers[1:])) if peers else (None, "")
 
-
+# Writes the SHA-256 checksum to a .sha256 file for a given chunk ID.
 def write_checksum(cid, sha_hex):
     with open(chunk_path(f"{cid}.sha256"), "w", encoding="utf-8") as f:
         f.write(sha_hex)
 
-
+# Heartbeat loop that periodically sends the list of chunk IDs to the master server.
 def heartbeat_loop():
     addr = f"{NODE_HOST}:{NODE_PORT}"
     while True:
@@ -40,8 +43,10 @@ def heartbeat_loop():
             print(f"[{NODE_ID}] hb error: {e}", flush=True)
         time.sleep(HB_INTERVAL)
 
-
+# ChunkHandler class that handles HTTP requests for chunk operations.
 class ChunkHandler(Handler):
+
+    # Handles GET requests to retrieve a chunk by its ID.
     def do_get(self):
         if not self.path.startswith("/chunk/"):
             self.reply_json(404, {"error": "not found"})
@@ -64,6 +69,7 @@ class ChunkHandler(Handler):
 
         self.reply(200, data)
 
+    # Handles PUT requests to store a chunk by its ID, with optional replication to other nodes.
     def do_put(self):
         if not self.path.startswith("/chunk/"):
             self.reply_json(404, {"error": "not found"})
@@ -98,6 +104,7 @@ class ChunkHandler(Handler):
 
         self.reply_json(200, {"ok": True, "size": len(data), "checksum": actual_sha})
 
+    # Handles POST requests for chunk replication and appending data to a chunk.
     def do_post(self):
         if self.path == "/replicate":
             body = self.read_json()
@@ -156,6 +163,7 @@ class ChunkHandler(Handler):
 
         self.reply_json(404, {"error": "not found"})
 
+    # Handles DELETE requests to remove a chunk by its ID.
     def do_delete(self):
         if not self.path.startswith("/chunk/"):
             self.reply_json(404, {"error": "not found"})

@@ -1,3 +1,6 @@
+
+# Python implemention of a client for a distributed file system that interacts with the master and chunk servers.
+
 import hashlib
 import json
 import math
@@ -14,7 +17,7 @@ from common import CHUNK_SIZE, MASTER_URL, req, req_json
 leases = {}  # dfs_name -> tail chunk lease
 lease_lock = __import__("threading").Lock()
 
-
+# Uploads a local file to the distributed file system, splitting it into chunks and sending them to the appropriate chunk servers.
 def put_file(local_path, dfs_name, workers=4):
     size = os.path.getsize(local_path)
     meta = req_json(
@@ -24,6 +27,7 @@ def put_file(local_path, dfs_name, workers=4):
     )
     csize = meta["chunk_size"]
 
+    # Sends a single chunk to its primary chunk server, with optional replication to secondary servers.
     def send_chunk(idx, c):
         with open(local_path, "rb") as f:
             f.seek(idx * csize)
@@ -39,10 +43,11 @@ def put_file(local_path, dfs_name, workers=4):
             fut.result()
     return {"name": dfs_name, "size": size, "chunks": len(meta["chunks"])}
 
-
+# Downloads a file from the distributed file system by fetching each chunk from its replicas and assembling them into a local file.
 def get_file(dfs_name, local_path, workers=4):
     meta = req_json(f"{MASTER_URL}/files/info?{urllib.parse.urlencode({'name': dfs_name})}")
 
+    # Fetches a single chunk from its replicas, trying each replica until one succeeds.
     def fetch_chunk(c):
         for addr in c["replicas"]:
             try:
@@ -60,7 +65,7 @@ def get_file(dfs_name, local_path, workers=4):
             f.write(p)
     return {"name": dfs_name, "size": sum(len(p) for p in parts), "chunks": len(parts)}
 
-
+# Appends data to a file in the distributed file system, acquiring a lease for the tail chunk and sending the data to the primary chunk server.
 def append_bytes(dfs_name, data):
     if len(data) > CHUNK_SIZE:
         raise ValueError(f"append of {len(data)} bytes exceeds chunk size {CHUNK_SIZE}")
@@ -100,17 +105,17 @@ def append_bytes(dfs_name, data):
                 raise
     raise RuntimeError("append failed")
 
-
+# Lists all files in the distributed file system by querying the master server.
 def list_files():
     return req_json(f"{MASTER_URL}/files/list")
 
-
+# Deletes a file from the distributed file system by sending a request to the master server and removing any associated lease.
 def delete_file(dfs_name):
     with lease_lock:
         leases.pop(dfs_name, None)
     return req_json(f"{MASTER_URL}/files/delete", method="POST", json_data={"name": dfs_name})
 
-
+# Computes the SHA-256 checksum of a local file by reading it in chunks and updating the hash object.
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -118,7 +123,7 @@ def sha256(path):
             h.update(b)
     return h.hexdigest()
 
-
+# Tests concurrent appends to a single file in the distributed file system, verifying that all replicas are identical and that no interleaving occurs.
 def concurrent_append_test(threads=4, appends_per_thread=25):
     name = f"bench_conc_app_int{int(time.time())}"
     expected_lines = set()
@@ -150,7 +155,7 @@ def concurrent_append_test(threads=4, appends_per_thread=25):
     if not ok:
         raise RuntimeError(f"concurrent append mismatch: expected {total} unique lines, got {len(actual_lines)}")
 
-
+# Benchmarks the distributed file system by uploading and downloading a large file with varying numbers of worker threads, measuring throughput and verifying data integrity.
 def benchmark(size_mb, workers_list):
     with tempfile.TemporaryDirectory() as tmp:
         src, dst = os.path.join(tmp, "src"), os.path.join(tmp, "dst")
